@@ -243,7 +243,12 @@ def main() -> int:
             status()
             return 0
         if not args.emoji:
-            args.emoji = input("Emoji cursor: ").strip()
+            if not sys.stdin.isatty():
+                raise ValueError("emoji required in noninteractive mode")
+            try:
+                args.emoji = input("Emoji cursor: ").strip()
+            except EOFError as error:
+                raise ValueError("emoji input cancelled") from error
         if not 24 <= args.size <= 128:
             raise ValueError("size must be between 24 and 128")
         hotspot = parse_hotspot(args.hotspot, args.size)

@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +31,17 @@ class EmojiCursorTests(unittest.TestCase):
             self.assertTrue((destination / "cursors" / "emoji").is_file())
             self.assertTrue((destination / "cursors" / "left_ptr").is_symlink())
             self.assertTrue((destination / "index.theme").is_file())
+
+    def test_empty_emoji_fails_cleanly_noninteractive(self):
+        result = subprocess.run(
+            [str(SCRIPT), "", "--build-only", "/tmp/emoji-cursor-empty-test"],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("emoji required in noninteractive mode", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
