@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Turn an X11 Linux cursor theme into any emoji."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    print("error: Pillow missing. Install with: python3 -m pip install Pillow", file=sys.stderr)
+    raise SystemExit(2)
+
+
+APP = "emoji-cursor"
+THEME = "EmojiCursor"
+ALIASES = {
+    "default", "left_ptr", "arrow", "top_left_arrow", "right_ptr",
+    "pointer", "hand", "hand1", "hand2", "grab", "grabbing",
+    "text", "xterm", "vertical-text", "crosshair", "cross", "tcross",
+    "move", "fleur", "all-scroll", "wait", "watch", "progress",
+    "help", "question_arrow", "not-allowed", "forbidden", "no-drop",
+    "copy", "alias", "context-menu", "cell", "dotbox", "dnd-copy",
+    "dnd-move", "dnd-none", "e-resize", "w-resize", "n-resize",
+    "s-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize",
+    "ew-resize", "ns-resize", "nesw-resize", "nwse-resize",
+    "col-resize", "row-resize", "zoom-in", "zoom-out",
+    "9d800788f1b08800ae810202380a0822",  # hand2
+    "08e8e1c95fe2fc01f976f1e063a24ccd",  # left_ptr
+    "3ecb610c1bf2410f44200f48c40d3599",  # left_ptr_watch
+    "00008160000006810000408080010102",  # fleur
+}
+
+
+def run(command: list[str], check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, text=True, capture_output=True, check=check)
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP
+
+
+def theme_dir() -> Path:
+    return Path.home() / ".icons" / THEME
+
+
+def find_emoji_font() -> Path:
+    override = os.environ.get("EMOJI_CURSOR_FONT")
+    if override and Path(override).is_file():
+        return Path(override)
+
+    if shutil.which("fc-match"):
+        result = run(["fc-match", "-f", "%{file}", "emoji"])
+        candidate = Path(result.stdout.strip())
+        if candidate.is_file():
+            return candidate
+
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+    ]
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return Path(candidate)
+    raise RuntimeError("emoji font not found; install fonts-noto-color-emoji")
+
+
+def load_font(path: Path) -> ImageFont.FreeTypeFont:
+    # Noto Color Emoji is a bitmap font and usually exposes only a 109px strike.
+    for size in (109, 128, 96, 72, 64, 48, 32):
+        try:
+            return ImageFont.truetype(str(path), size)
+        except OSError:
+            continue
+    raise RuntimeError(f"cannot load emoji font: {path}")
+
+
+def render_emoji(emoji: str, size: int, output: Path) -> None:
+    if not emoji.strip():
+        raise ValueError("emoji cannot be empty")
+
+    font = load_font(find_emoji_font())
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    try:
+        box = draw.textbbox((0, 0), emoji, font=font, embedded_color=True)
+        draw.text((-box[0], -box[1]), emoji, font=font, embedded_color=True)
+    except (TypeError, OSError):
+        box = draw.textbbox((0, 0), emoji, font=font)
+        draw.text((-box[0], -box[1]), emoji, font=font, fill="white")
+
+    glyph = canvas.crop(canvas.getbbox())
+    if not glyph.getbbox():
+        raise ValueError(f"font cannot render {emoji!r}")
+
+    margin = max(2, size // 16)
+    usable = size - margin * 2
+    glyph.thumbnail((usable, usable), Image.Resampling.LANCZOS)
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    x = (size - glyph.width) // 2
+    y = (size - glyph.height) // 2
+    image.alpha_composite(glyph, (x, y))
+    image.save(output)
+
+
+def parse_hotspot(value: str, size: int) -> tuple[int, int]:
+    if value == "center":
+        return size // 2, size // 2
+    try:
+        x_text, y_text = value.split(",", 1)
+        x, y = int(x_text), int(y_text)
+    except ValueError as error:
+        raise ValueError("hotspot must be 'center' or X,Y") from error
+    if not (0 <= x < size and 0 <= y < size):
+        raise ValueError(f"hotspot must be inside 0..{size - 1}")
+    return x, y
+
+
+def build_theme(emoji: str, size: int, hotspot: tuple[int, int], destination: Path) -> None:
+    if not shutil.which("xcursorgen"):
+        raise RuntimeError("xcursorgen missing; install package 'xcursorgen'")
+
+    cursors = destination / "cursors"
+    cursors.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="emoji-cursor-") as temporary:
+        temporary_path = Path(temporary)
+        png = temporary_path / "emoji.png"
+        config = temporary_path / "cursor.conf"
+        render_emoji(emoji, size, png)
+        config.write_text(f"{size} {hotspot[0]} {hotspot[1]} {png}\n", encoding="utf-8")
+        result = run(["xcursorgen", str(config), str(cursors / "emoji")])
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "xcursorgen failed")
+
+    for alias in ALIASES:
+        link = cursors / alias
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to("emoji")
+
+    (destination / "index.theme").write_text(
+        "[Icon Theme]\n"
+        "Name=Emoji Cursor\n"
+        f"Comment=Cursor generated from {emoji}\n"
+        "Inherits=Adwaita\n",
+        encoding="utf-8",
+    )
+    (destination / "emoji.json").write_text(
+        json.dumps({"emoji": emoji, "size": size, "hotspot": hotspot}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def xfce_get(property_name: str) -> str | None:
+    if not shutil.which("xfconf-query"):
+        return None
+    result = run(["xfconf-query", "-c", "xsettings", "-p", property_name])
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def save_previous_theme() -> None:
+    state_file = config_dir() / "state.json"
+    if state_file.exists():
+        return
+    state = {
+        "xfce_theme": xfce_get("/Gtk/CursorThemeName"),
+        "xfce_size": xfce_get("/Gtk/CursorThemeSize"),
+    }
+    config_dir().mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def apply_theme(name: str, size: int | None = None) -> None:
+    os.environ["XCURSOR_THEME"] = name
+    if shutil.which("xfconf-query"):
+        run(["xfconf-query", "-c", "xsettings", "-p", "/Gtk/CursorThemeName", "-s", name])
+        if size is not None:
+            run(["xfconf-query", "-c", "xsettings", "-p", "/Gtk/CursorThemeSize", "-s", str(size)])
+    if shutil.which("gsettings"):
+        run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", name])
+        if size is not None:
+            run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", str(size)])
+    if shutil.which("xsetroot") and os.environ.get("DISPLAY"):
+        run(["xsetroot", "-cursor_name", "left_ptr"])
+
+
+def reset_theme() -> None:
+    state_file = config_dir() / "state.json"
+    name, size = "default", None
+    if state_file.exists():
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        name = state.get("xfce_theme") or "default"
+        raw_size = state.get("xfce_size")
+        size = int(raw_size) if raw_size and raw_size.isdigit() else None
+    apply_theme(name, size)
+    state_file.unlink(missing_ok=True)
+    print(f"Cursor restored: {name}")
+
+
+def status() -> None:
+    metadata = theme_dir() / "emoji.json"
+    if not metadata.exists():
+        print("No emoji cursor installed.")
+        return
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    print(f"Emoji: {data['emoji']}")
+    print(f"Size: {data['size']}px")
+    print(f"Theme: {theme_dir()}")
+    print(f"XFCE active theme: {xfce_get('/Gtk/CursorThemeName') or 'unknown'}")
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(
+        prog=APP,
+        description="Turn your Linux X11 mouse cursor into any emoji.",
+        epilog="Example: emoji-cursor '🔥'",
+    )
+    result.add_argument("emoji", nargs="?", help="emoji or short emoji sequence")
+    result.add_argument("-s", "--size", type=int, default=64, help="cursor size, 24-128 (default: 64)")
+    result.add_argument("--hotspot", default="center", metavar="center|X,Y", help="click point (default: center)")
+    result.add_argument("--reset", action="store_true", help="restore cursor theme active before first use")
+    result.add_argument("--status", action="store_true", help="show installed emoji cursor")
+    result.add_argument("--build-only", metavar="DIR", type=Path, help="build theme in DIR without applying it")
+    return result
+
+
+def main() -> int:
+    args = parser().parse_args()
+    try:
+        if args.reset:
+            reset_theme()
+            return 0
+        if args.status:
+            status()
+            return 0
+        if not args.emoji:
+            args.emoji = input("Emoji cursor: ").strip()
+        if not 24 <= args.size <= 128:
+            raise ValueError("size must be between 24 and 128")
+        hotspot = parse_hotspot(args.hotspot, args.size)
+        destination = args.build_only.expanduser() if args.build_only else theme_dir()
+        build_theme(args.emoji, args.size, hotspot, destination)
+        if args.build_only:
+            print(f"Theme built: {destination}")
+        else:
+            save_previous_theme()
+            apply_theme(THEME, args.size)
+            digest = hashlib.sha256(args.emoji.encode()).hexdigest()[:8]
+            print(f"Cursor changed to {args.emoji} ({args.size}px, id {digest})")
+            print("Some open apps may need restart. Restore with: emoji-cursor --reset")
+        return 0
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
